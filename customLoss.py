@@ -910,32 +910,38 @@ class SpatialConsistencyLoss(nn.Module):
 
         return self.lambda_weight * loss
 
+class SpatialConsistencyLossV2(nn.Module):
+    def __init__(self, num_classes=11, bg_class=0, strict=False, gap=2):
+        super().__init__()
+        c = torch.arange(num_classes)
+        d = (c[:, None] - c[None, :]).abs()
+        M = (d > (0 if strict else gap)).float()          # penalized pairs
+        M[bg_class, :] = 0; M[:, bg_class] = 0
+        self.register_buffer("M", M)
+
+    def forward(self, pred, target=None):
+        p = torch.softmax(pred, dim=1)
+        total = 0.0
+        for a, b in ((p[..., :-1], p[..., 1:]), (p[..., :-1, :], p[..., 1:, :])):
+            total = total + (a * torch.einsum("cd,bdhw->bchw", self.M, b)).sum(1).mean()
+        return total        # raw, no lambda
 
 class Stage2Loss(nn.Module):
-    def __init__(self, lambda_weight=0.1, num_classes=11, strict=False, gap=2, focal_gamma=2.0):
+    def __init__(self, lambda_weight=0.1, num_classes=11, strict=False, gap=2, gamma=2.0):
         super().__init__()
-        # Replace CE with Focal Loss
-        self.focal = FocalLoss(gamma=focal_gamma)
-        
-        self.sp = SpatialConsistencyLoss(
-            lambda_weight=lambda_weight,
-            num_classes=num_classes,
-            strict=strict,
-            gap=gap
-        )
+        self.focal = FocalLoss(gamma=gamma)
+        self.sp = SpatialConsistencyLoss(lambda_weight=lambda_weight, num_classes=num_classes,
+                                         strict=strict, gap=gap)
+        self.lam = lambda_weight
+        self.step = 0
+        self.last = {}
 
     def forward(self, pred, target):
-        # Calculate Focal instead of CE
-        focal_loss = self.focal(pred, target.long())
-        sp_loss = self.sp(pred, target)
-        
-        if not hasattr(self, '_step'):
-            self._step = 0
-        self._step += 1
-        
-        if self._step % 50 == 0:  # print every 50 batches
-            print(f"  Focal: {focal_loss.item():.4f} | Spatial(weighted): {sp_loss.item():.4f} "
-                  f"| Spatial(raw): {(sp_loss/self.sp.lambda_weight).item():.4f}")
-        
-        # Return the combined loss
-        return focal_loss + sp_loss
+        f = self.focal(pred, target.long())
+        sp = self.sp(pred, target) if self.lam > 0 else pred.new_zeros(())
+        self.step += 1
+        self.last = {"focal": f.item(), "sp_weighted": sp.item(),
+                     "sp_raw": (sp / self.lam).item() if self.lam > 0 else float("nan")}
+        if self.step % 50 == 0:
+            print(f"  Focal {self.last['focal']:.4f} | Spatial(w) {self.last['sp_weighted']:.4f} | raw {self.last['sp_raw']:.4f}")
+        return f + sp

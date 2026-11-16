@@ -352,13 +352,13 @@ class MCUNet(nn.Module):
         super().__init__()
     
         
-        #self.in_channels = in_channels
+        self.in_channels = in_channels
         
         print("in constructor inchannel: " + str(in_channels))
 
-        self.fusion = nn.Conv2d(in_channels = 45, out_channels = 1, kernel_size = 1, padding="same")
+        #self.fusion = nn.Conv2d(in_channels = 45, out_channels = 1, kernel_size = 1, padding="same")
         
-        self.in_channels = 1
+        #self.in_channels = 1
         
         self.out_channels = out_channels
         self.n_blocks = n_blocks
@@ -446,7 +446,7 @@ class MCUNet(nn.Module):
         
         encoder_output = []
         
-        x = self.fusion(x)
+        #x = self.fusion(x)
 
         # Encoder pathway
         for module in self.down_blocks:
