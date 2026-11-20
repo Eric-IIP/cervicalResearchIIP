@@ -15,7 +15,7 @@ for c, (g, l) in CLASS_MAP.items():
 ID_OF = {g: np.array([c for c, (gg, l) in sorted(CLASS_MAP.items(), key=lambda t: t[1][1]) if gg == g])
          for g in (1, 2)} if CLASS_MAP else {}
 
-def decode_probs(prob, reverse=False, beta=0.0, eps=1e-6, sigma_x = 10.0):
+def decode_probs(prob, reverse=False, beta=0.0, eps=1e-6, sigma_x = 6.0):
     """prob: [C,H,W] softmax (numpy, sums to 1 over C). Returns [H,W] int mask.
     reverse: True if C2 is at the bottom of the image. beta: cost per level change (>0 favors long runs)."""
     assert CLASS_MAP and all(len(ID_OF[g]) == L for g in (1, 2)), "fill in CLASS_MAP"
