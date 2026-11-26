@@ -927,21 +927,75 @@ class SpatialConsistencyLossV2(nn.Module):
         return total        # raw, no lambda
 
 class Stage2Loss(nn.Module):
-    def __init__(self, lambda_weight=0.1, num_classes=11, strict=False, gap=2, gamma=2.0):
+    def __init__(self, lambda_weight=0.0, crf_weight=1.0, num_classes=11,
+                 strict=False, gap=2, focal_gamma=2.0, crf_row_stride=1):
         super().__init__()
-        self.focal = FocalLoss(gamma=gamma)
-        self.sp = SpatialConsistencyLoss(lambda_weight=lambda_weight, num_classes=num_classes,
-                                         strict=strict, gap=gap)
-        self.lam = lambda_weight
-        self.step = 0
-        self.last = {}
+        self.focal = FocalLoss(gamma=focal_gamma)
+        self.sp  = SpatialConsistencyLoss(lambda_weight=lambda_weight, num_classes=num_classes,
+                                          strict=strict, gap=gap) if lambda_weight > 0 else None
+        self.crf = ColumnOrderCRFLoss(row_stride=crf_row_stride) if crf_weight > 0 else None
+        self.crf_w = crf_weight
+        self.step, self.last = 0, {}
 
     def forward(self, pred, target):
-        f = self.focal(pred, target.long())
-        sp = self.sp(pred, target) if self.lam > 0 else pred.new_zeros(())
+        t = target.long()
+        total = f = self.focal(pred, t)
+        self.last = {"focal": f.item()}
+        if self.sp is not None:
+            sp = self.sp(pred, t); total = total + sp
+            self.last["spatial_w"] = sp.item()
+        if self.crf is not None:
+            c = self.crf(pred, t); total = total + self.crf_w * c
+            self.last["crf_raw"] = c.item()
         self.step += 1
-        self.last = {"focal": f.item(), "sp_weighted": sp.item(),
-                     "sp_raw": (sp / self.lam).item() if self.lam > 0 else float("nan")}
         if self.step % 50 == 0:
-            print(f"  Focal {self.last['focal']:.4f} | Spatial(w) {self.last['sp_weighted']:.4f} | raw {self.last['sp_raw']:.4f}")
-        return f + sp
+            print("  " + " | ".join(f"{k} {v:.4f}" for k, v in self.last.items()))
+        return total
+    
+import torch, torch.nn as nn
+
+BODY_IDS = [2, 4, 6, 8, 10]   # C2..C6, group 1
+ARCH_IDS = [1, 3, 5, 7, 9]    # C2..C6, group 2
+
+class ColumnOrderCRFLoss(nn.Module):
+    """log Z - score(GT) per image column and group, averaged per pixel.
+    Z sums over all non-decreasing level sequences (same table as the decoder, max -> logsumexp)."""
+    def __init__(self, ids_by_group=None, num_classes=11, row_stride=1):
+        super().__init__()
+        self.ids = ids_by_group or {1: BODY_IDS, 2: ARCH_IDS}
+        self.row_stride = row_stride
+        group = torch.zeros(num_classes, dtype=torch.long)
+        level = torch.zeros(num_classes, dtype=torch.long)
+        for g, ids in self.ids.items():
+            for l, c in enumerate(ids):
+                group[c] = g; level[c] = l
+        self.register_buffer("group", group)
+        self.register_buffer("level", level)
+
+    def forward(self, logits, target):                 # logits [B,11,H,W], target [B,H,W]
+        logits, target = logits.float(), target.long()
+        if self.row_stride > 1:                        # a subsequence of a monotone sequence is still monotone
+            logits = logits[:, :, ::self.row_stride, :]
+            target = target[:, ::self.row_stride, :]
+        B, C, H, W = logits.shape
+        group = self.group.to(target.device)
+        level = self.level.to(target.device)
+        gt_group, gt_level = group[target], level[target]
+        total, npix = logits.new_zeros(()), 0
+        for g, ids in self.ids.items():
+            s = logits[:, ids]                         # [B,5,H,W]
+            L = s.shape[1]
+            m = gt_group == g                          # pixels of this group in the ground truth
+            if not m.any():
+                continue
+            alpha = logits.new_full((B, L, W), -1e4)
+            alpha[:, 0] = 0.0                          # virtual start: any first level allowed
+            for y in range(H):
+                new = s[:, :, y, :] + torch.logcumsumexp(alpha, dim=1)   # previous level <= current
+                alpha = torch.where(m[:, y, :].unsqueeze(1), new, alpha) # rows outside the group are skipped
+            logZ = torch.logsumexp(alpha, dim=1)       # [B,W]
+            gt_score = (s.gather(1, gt_level.unsqueeze(1)).squeeze(1) * m).sum(1)   # [B,W]
+            has = m.any(1)                             # columns that contain this group
+            total = total + (logZ - gt_score)[has].sum()
+            npix += int(m.sum())
+        return total / max(npix, 1)
